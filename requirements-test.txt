@@ -1,0 +1,20 @@
+# ── Test runner ────────────────────────────────────────────────────────────────
+pytest>=7.4.0
+pytest-timeout>=2.2.0        # per-test timeouts (optional but recommended)
+pytest-mock>=3.12.0          # cleaner mock fixtures
+
+# ── Core mocking ───────────────────────────────────────────────────────────────
+boto3>=1.34.0                 # AWS SDK (mocked in unit tests; real in integration)
+moto[all]>=5.0.0              # AWS service mocks for integration-style tests
+
+# ── Airflow & providers (DAG structure tests) ──────────────────────────────────
+# Pin to a minor version to match the MWAA environment (Airflow 2.9.2).
+apache-airflow==2.9.2
+apache-airflow-providers-amazon>=8.0.0
+
+# ── PySpark (ETL transformation tests) ────────────────────────────────────────
+# Must match the Glue 4.0 runtime: Spark 3.3.x / Python 3.10
+pyspark==3.3.2
+
+# ── Typing / utilities ─────────────────────────────────────────────────────────
+typing-extensions>=4.9.0

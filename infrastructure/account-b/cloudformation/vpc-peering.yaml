@@ -1,0 +1,103 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account B (Data Engineering Account) — VPC Peering connection to Account A's
+  central data lake VPC. Adds explicit route table entries so that MWAA and
+  Redshift Serverless traffic destined for Account A's CIDR block is forwarded
+  through the peering connection rather than the NAT Gateway.
+  NOTE: The VPC Peering connection itself is created in Account B; the peer
+  acceptor CloudFormation stack must be deployed in Account A separately, or
+  the peering request accepted manually / via the account-a peering acceptor stack.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+  VpcStackName:
+    Type: String
+    Description: CloudFormation stack name for Account B VPC resources
+  AccountAId:
+    Type: String
+    Description: AWS Account ID for Account A (Central Data Lake)
+  AccountAVpcId:
+    Type: String
+    Description: VPC ID in Account A to peer with
+  AccountAVpcCidr:
+    Type: String
+    Description: CIDR block of Account A VPC (e.g., 10.0.0.0/16)
+  AccountARoleArn:
+    Type: String
+    Description: >
+      ARN of the IAM role in Account A that CloudFormation uses to accept
+      the peering request (requires ec2:AcceptVpcPeeringConnection permission)
+
+Resources:
+
+  # ── VPC Peering Connection ───────────────────────────────────────────────────
+  VPCPeeringConnection:
+    Type: AWS::EC2::VPCPeeringConnection
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub "${VpcStackName}-VpcId"
+      PeerVpcId: !Ref AccountAVpcId
+      PeerOwnerId: !Ref AccountAId
+      PeerRoleArn: !Ref AccountARoleArn
+      Tags:
+        - Key: Name
+          Value: !Sub "accountb-to-accounta-peering-${EnvironmentName}"
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Purpose
+          Value: CrossAccountDataLake
+
+  # ── Route Table Entries — MWAA Subnet 1 ─────────────────────────────────────
+  # Direct all traffic destined for Account A's CIDR through the peering link.
+  MWAASubnet1PeeringRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCPeeringConnection
+    Properties:
+      RouteTableId:
+        Fn::ImportValue: !Sub "${VpcStackName}-MWAAPrivateRouteTable1"
+      DestinationCidrBlock: !Ref AccountAVpcCidr
+      VpcPeeringConnectionId: !Ref VPCPeeringConnection
+
+  MWAASubnet2PeeringRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCPeeringConnection
+    Properties:
+      RouteTableId:
+        Fn::ImportValue: !Sub "${VpcStackName}-MWAAPrivateRouteTable2"
+      DestinationCidrBlock: !Ref AccountAVpcCidr
+      VpcPeeringConnectionId: !Ref VPCPeeringConnection
+
+  # ── Route Table Entries — Redshift Subnets ───────────────────────────────────
+  RedshiftPeeringRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCPeeringConnection
+    Properties:
+      RouteTableId:
+        Fn::ImportValue: !Sub "${VpcStackName}-RedshiftPrivateRouteTable"
+      DestinationCidrBlock: !Ref AccountAVpcCidr
+      VpcPeeringConnectionId: !Ref VPCPeeringConnection
+
+  # ── Security Group Ingress Rules ─────────────────────────────────────────────
+  # Allow Account A VPC CIDR to reach Redshift port 5439 (for future bi-directional flows)
+  RedshiftIngressFromAccountA:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId:
+        Fn::ImportValue: !Sub "${VpcStackName}-RedshiftSecurityGroup"
+      IpProtocol: tcp
+      FromPort: 5439
+      ToPort: 5439
+      CidrIp: !Ref AccountAVpcCidr
+      Description: Allow Redshift connections originating from Account A VPC
+
+Outputs:
+  VPCPeeringConnectionId:
+    Value: !Ref VPCPeeringConnection
+    Description: >
+      VPC Peering Connection ID — share this with Account A team so they can
+      accept the peering request and add corresponding route table entries on
+      Account A's side pointing back to Account B's CIDR block.
+    Export:
+      Name: !Sub "${AWS::StackName}-PeeringConnectionId"

@@ -1,0 +1,336 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account B (Data Engineering Account) — AWS Glue Jobs and Crawlers.
+  Defines all three Glue jobs (batch ETL, Redshift COPY, streaming) and
+  three crawlers (raw, staging, analytics). All jobs reference scripts
+  stored in the Glue assets S3 bucket; all crawlers use GlueExecutionRole-AccountB.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+  IAMStackName:
+    Type: String
+    Description: Account B IAM stack name (imports GlueExecutionRoleArn)
+  AccountAId:
+    Type: String
+    Description: Account A AWS Account ID
+  AccountBId:
+    Type: String
+    Description: Account B AWS Account ID (used to construct S3 asset bucket name)
+  RawBucketName:
+    Type: String
+    Description: Account A raw S3 bucket name
+  StagingBucketName:
+    Type: String
+    Description: Account A staging S3 bucket name
+  AnalyticsBucketName:
+    Type: String
+    Description: Account A analytics S3 bucket name
+  CrossAccountGlueRoleArn:
+    Type: String
+    Description: ARN of CrossAccountGlueRole-AccountA
+  GlueExternalId:
+    Type: String
+    Description: STS ExternalId for cross-account Glue role assumption
+  RedshiftSecretArn:
+    Type: String
+    Description: Secrets Manager ARN for Redshift ETL user credentials
+  RedshiftWorkgroup:
+    Type: String
+    Default: datalake-wg
+  RedshiftDatabase:
+    Type: String
+    Default: datalake
+  KinesisStreamArn:
+    Type: String
+    Default: ""
+    Description: ARN of Kinesis Data Stream for CDC streaming (leave empty to skip streaming job)
+  GlueWorkerType:
+    Type: String
+    Default: G.1X
+    AllowedValues: [G.025X, G.1X, G.2X]
+  GlueNumWorkers:
+    Type: Number
+    Default: 10
+
+Conditions:
+  StreamingEnabled: !Not [!Equals [!Ref KinesisStreamArn, ""]]
+
+Resources:
+
+  # ── Glue Scripts S3 Bucket ────────────────────────────────────────────────
+  GlueAssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName: !Sub "aws-glue-scripts-${AccountBId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Purpose
+          Value: GlueScripts
+
+  # ── Job 1: Raw → Staging ETL (Batch) ─────────────────────────────────────
+  RawToStagingGlueJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "raw-to-staging-etl-${EnvironmentName}"
+      Description: >
+        PySpark batch ETL: reads raw Parquet from Account A S3, applies schema
+        enforcement, DQ validation, deduplication, and business transformations,
+        then writes cleaned Parquet to Account A staging bucket.
+      Role:
+        Fn::ImportValue: !Sub "${IAMStackName}-GlueExecutionRoleArn"
+      GlueVersion: "4.0"
+      WorkerType: !Ref GlueWorkerType
+      NumberOfWorkers: !Ref GlueNumWorkers
+      Timeout: 120
+      ExecutionClass: STANDARD
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub "s3://${GlueAssetsBucket}/scripts/raw_to_staging_etl.py"
+      DefaultArguments:
+        "--SOURCE_BUCKET":              !Ref RawBucketName
+        "--TARGET_BUCKET":              !Ref StagingBucketName
+        "--CROSS_ACCOUNT_ROLE":         !Ref CrossAccountGlueRoleArn
+        "--EXTERNAL_ID":                !Ref GlueExternalId
+        "--SOURCE_DATABASE":            "datalake_raw"
+        "--TARGET_DATABASE":            "datalake_staging"
+        "--SOURCE_TABLE":               "events"
+        "--ENABLE_BOOKMARKS":           "true"
+        "--job-bookmark-option":        "job-bookmark-enable"
+        "--enable-metrics":             "true"
+        "--enable-spark-ui":            "true"
+        "--spark-event-logs-path":      !Sub "s3://${GlueAssetsBucket}/spark-history-logs/"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--enable-continuous-log-filter":     "true"
+        "--TempDir":                    !Sub "s3://aws-glue-temporary-${AccountBId}-${AWS::Region}/temp/"
+        "--extra-py-files":             ""
+        "--extra-jars":                 ""
+      ExecutionProperty:
+        MaxConcurrentRuns: 3
+      MaxRetries: 1
+      Tags:
+        Environment: !Ref EnvironmentName
+        Stage: Bronze-to-Silver
+
+  # ── Job 2: Staging → Redshift COPY ───────────────────────────────────────
+  StagingToRedshiftGlueJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "staging-to-redshift-copy-${EnvironmentName}"
+      Description: >
+        Glue job that bulk-loads validated staging Parquet into Redshift Serverless
+        staging tables using the high-throughput COPY command. Runs after
+        raw-to-staging-etl and before the Redshift stored procedure MERGE.
+      Role:
+        Fn::ImportValue: !Sub "${IAMStackName}-GlueExecutionRoleArn"
+      GlueVersion: "4.0"
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Timeout: 60
+      ExecutionClass: STANDARD
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub "s3://${GlueAssetsBucket}/scripts/staging_to_redshift_copy.py"
+      DefaultArguments:
+        "--STAGING_BUCKET":         !Ref StagingBucketName
+        "--CROSS_ACCOUNT_ROLE":     !Ref CrossAccountGlueRoleArn
+        "--EXTERNAL_ID":            !Ref GlueExternalId
+        "--REDSHIFT_SECRET_ARN":    !Ref RedshiftSecretArn
+        "--REDSHIFT_WORKGROUP":     !Ref RedshiftWorkgroup
+        "--REDSHIFT_DATABASE":      !Ref RedshiftDatabase
+        "--SOURCE_TABLE":           "events"
+        "--TARGET_SCHEMA":          "staging"
+        "--TRUNCATE_TARGET":        "true"
+        "--job-bookmark-option":    "job-bookmark-disable"
+        "--enable-metrics":         "true"
+        "--TempDir":                !Sub "s3://aws-glue-temporary-${AccountBId}-${AWS::Region}/temp/"
+      ExecutionProperty:
+        MaxConcurrentRuns: 3
+      MaxRetries: 1
+      Tags:
+        Environment: !Ref EnvironmentName
+        Stage: Silver-to-Redshift
+
+  # ── Job 3: Kinesis CDC Streaming (G.025X) ─────────────────────────────────
+  StreamingCDCGlueJob:
+    Type: AWS::Glue::Job
+    Condition: StreamingEnabled
+    Properties:
+      Name: !Sub "cdc-streaming-etl-${EnvironmentName}"
+      Description: >
+        G.025X Glue Structured Streaming job consuming CDC events from Kinesis.
+        Runs 24/7. Writes micro-batches to Account A raw S3 bucket.
+        Cost: ~75% cheaper than G.1X for continuous low-volume streams.
+      Role:
+        Fn::ImportValue: !Sub "${IAMStackName}-GlueExecutionRoleArn"
+      GlueVersion: "4.0"
+      WorkerType: G.025X
+      NumberOfWorkers: 10
+      Timeout: 2880
+      ExecutionClass: STANDARD
+      Command:
+        Name: gluestreaming
+        PythonVersion: "3"
+        ScriptLocation: !Sub "s3://${GlueAssetsBucket}/scripts/streaming_etl.py"
+      DefaultArguments:
+        "--KINESIS_STREAM_ARN":    !Ref KinesisStreamArn
+        "--TARGET_BUCKET":         !Ref RawBucketName
+        "--CROSS_ACCOUNT_ROLE":    !Ref CrossAccountGlueRoleArn
+        "--EXTERNAL_ID":           !Ref GlueExternalId
+        "--TARGET_TABLE":          "events_stream"
+        "--TARGET_DATABASE":       "datalake_raw"
+        "--CHECKPOINT_LOCATION":   !Sub "s3://${GlueAssetsBucket}/checkpoints/cdc-streaming/"
+        "--MICRO_BATCH_WINDOW_SECS": "60"
+        "--STARTING_POSITION":     "LATEST"
+        "--enable-metrics":        "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--job-bookmark-option":   "job-bookmark-disable"
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+      MaxRetries: 0
+      Tags:
+        Environment: !Ref EnvironmentName
+        Stage: Streaming-Bronze
+
+  # ── Crawler 1: Raw Data ───────────────────────────────────────────────────
+  RawDataCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "datalake-raw-crawler-${EnvironmentName}"
+      Description: Crawls Account A raw S3 bucket to update datalake_raw Data Catalog
+      Role:
+        Fn::ImportValue: !Sub "${IAMStackName}-GlueExecutionRoleArn"
+      DatabaseName: datalake_raw
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${RawBucketName}/raw/"
+            Exclusions:
+              - "**/_SUCCESS"
+              - "**/_metadata"
+              - "**/quarantine/**"
+            SampleSize: 10
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: DEPRECATE_IN_DATABASE
+      RecrawlPolicy:
+        RecrawlBehavior: CRAWL_NEW_FOLDERS_ONLY
+      Configuration: !Sub |
+        {
+          "Version": 1.0,
+          "CrawlerOutput": {
+            "Partitions": {"AddOrUpdateBehavior": "InheritFromTable"},
+            "Tables": {"AddOrUpdateBehavior": "MergeNewColumns"}
+          },
+          "Grouping": {
+            "TableGroupingPolicy": "CombineCompatibleSchemas",
+            "TableLevelConfiguration": 3
+          }
+        }
+      Tags:
+        Environment: !Ref EnvironmentName
+        DataQuality: Raw
+
+  # ── Crawler 2: Staging Data ───────────────────────────────────────────────
+  StagingDataCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "datalake-staging-crawler-${EnvironmentName}"
+      Description: Crawls Account A staging S3 bucket to update datalake_staging catalog
+      Role:
+        Fn::ImportValue: !Sub "${IAMStackName}-GlueExecutionRoleArn"
+      DatabaseName: datalake_staging
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${StagingBucketName}/staging/"
+            Exclusions:
+              - "**/quarantine/**"
+              - "**/_SUCCESS"
+            SampleSize: 5
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: DEPRECATE_IN_DATABASE
+      RecrawlPolicy:
+        RecrawlBehavior: CRAWL_NEW_FOLDERS_ONLY
+      Tags:
+        Environment: !Ref EnvironmentName
+        DataQuality: Validated
+
+  # ── Crawler 3: Analytics / UNLOAD Output ─────────────────────────────────
+  AnalyticsCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "datalake-analytics-crawler-${EnvironmentName}"
+      Description: Crawls Account A analytics bucket for Redshift UNLOAD output
+      Role:
+        Fn::ImportValue: !Sub "${IAMStackName}-GlueExecutionRoleArn"
+      DatabaseName: datalake_analytics
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${AnalyticsBucketName}/unload/"
+            Exclusions:
+              - "**/_metadata"
+            SampleSize: 3
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      RecrawlPolicy:
+        RecrawlBehavior: CRAWL_NEW_FOLDERS_ONLY
+      Tags:
+        Environment: !Ref EnvironmentName
+        DataQuality: Certified
+
+  # ── CloudWatch Alarms ─────────────────────────────────────────────────────
+  RawToStagingJobFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "glue-raw-to-staging-failures-${EnvironmentName}"
+      AlarmDescription: Glue raw-to-staging ETL job has failed
+      Namespace: Glue
+      MetricName: glue.driver.aggregate.numFailedTasks
+      Dimensions:
+        - Name: JobName
+          Value: !Ref RawToStagingGlueJob
+        - Name: JobRunId
+          Value: ALL
+        - Name: Type
+          Value: gauge
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  RawToStagingJobName:
+    Value: !Ref RawToStagingGlueJob
+    Export:
+      Name: !Sub "${AWS::StackName}-RawToStagingJobName"
+  StagingToRedshiftJobName:
+    Value: !Ref StagingToRedshiftGlueJob
+    Export:
+      Name: !Sub "${AWS::StackName}-StagingToRedshiftJobName"
+  RawCrawlerName:
+    Value: !Ref RawDataCrawler
+    Export:
+      Name: !Sub "${AWS::StackName}-RawCrawlerName"
+  GlueAssetsBucketName:
+    Value: !Ref GlueAssetsBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-GlueAssetsBucket"

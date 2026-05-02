@@ -1,0 +1,284 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account B (Data Engineering Account) — IAM execution roles for Glue, MWAA,
+  and Redshift Serverless. Each role is scoped to least-privilege and includes
+  explicit sts:AssumeRole permissions to assume the corresponding cross-account
+  roles in Account A, enabling zero-trust cross-account access patterns.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+  AccountAId:
+    Type: String
+    Description: AWS Account ID of the Central Data Lake account (Account A)
+  MWAABucketName:
+    Type: String
+    Description: S3 bucket name storing MWAA DAGs, requirements, and plugins
+
+Resources:
+
+  # ── Glue Execution Role ──────────────────────────────────────────────────────
+  GlueExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: GlueExecutionRole-AccountB
+      Description: Execution role for AWS Glue ETL jobs in Account B
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: GlueCrossAccountAssumeRole
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Assume Account A cross-account role to access central S3
+              - Sid: AssumeAccountAGlueRole
+                Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub "arn:aws:iam::${AccountAId}:role/CrossAccountGlueRole-AccountA"
+                Condition:
+                  StringEquals:
+                    sts:ExternalId: !Sub "glue-cross-account-${EnvironmentName}"
+        - PolicyName: GlueLocalS3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Glue scripts and temp files in Account B
+              - Sid: GlueScriptsBucketAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::aws-glue-scripts-${AWS::AccountId}-${AWS::Region}"
+                  - !Sub "arn:aws:s3:::aws-glue-scripts-${AWS::AccountId}-${AWS::Region}/*"
+                  - !Sub "arn:aws:s3:::aws-glue-temporary-${AWS::AccountId}-${AWS::Region}"
+                  - !Sub "arn:aws:s3:::aws-glue-temporary-${AWS::AccountId}-${AWS::Region}/*"
+              - Sid: GlueCloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*"
+        - PolicyName: GlueLakeFormationAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LakeFormationCredentialVending
+                Effect: Allow
+                Action:
+                  - lakeformation:GetDataAccess
+                  - lakeformation:GrantPermissions
+                  - lakeformation:ListPermissions
+                Resource: "*"
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Service
+          Value: AWSGlue
+
+  # ── MWAA Execution Role ──────────────────────────────────────────────────────
+  MWAAExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: MWAAExecutionRole-AccountB
+      Description: Execution role for Amazon MWAA (Managed Airflow) in Account B
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: airflow-env.amazonaws.com
+            Action: sts:AssumeRole
+          - Effect: Allow
+            Principal:
+              Service: airflow.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: MWAACrossAccountAssumeRole
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AssumeAccountAMWAARole
+                Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub "arn:aws:iam::${AccountAId}:role/CrossAccountMWAARole-AccountA"
+                Condition:
+                  StringEquals:
+                    sts:ExternalId: !Sub "mwaa-cross-account-${EnvironmentName}"
+        - PolicyName: MWAALocalOperations
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # MWAA needs access to its own DAGs/requirements S3 bucket
+              - Sid: MWAABucketAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:ListBucket
+                  - s3:PutObject
+                Resource:
+                  - !Sub "arn:aws:s3:::${MWAABucketName}"
+                  - !Sub "arn:aws:s3:::${MWAABucketName}/*"
+              - Sid: MWAAPublishMetrics
+                Effect: Allow
+                Action:
+                  - airflow:PublishMetrics
+                Resource: !Sub "arn:aws:airflow:${AWS::Region}:${AWS::AccountId}:environment/*"
+              - Sid: MWAACloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                  - logs:GetLogEvents
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:airflow-*"
+              - Sid: MWAAKMSAccess
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:DescribeKey
+                  - kms:GenerateDataKey*
+                  - kms:Encrypt
+                Resource: "*"
+                Condition:
+                  StringLike:
+                    kms:ViaService: !Sub "sqs.${AWS::Region}.amazonaws.com"
+              - Sid: MWAASQSAccess
+                Effect: Allow
+                Action:
+                  - sqs:ChangeMessageVisibility
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:GetQueueUrl
+                  - sqs:ReceiveMessage
+                  - sqs:SendMessage
+                Resource: !Sub "arn:aws:sqs:${AWS::Region}:*:airflow-celery-*"
+              # Glue control plane — trigger and monitor jobs without assuming Account A role
+              - Sid: GlueJobControl
+                Effect: Allow
+                Action:
+                  - glue:StartJobRun
+                  - glue:GetJobRun
+                  - glue:GetJobRuns
+                  - glue:BatchStopJobRun
+                  - glue:StartCrawler
+                  - glue:GetCrawler
+                  - glue:GetCrawlerMetrics
+                  - glue:ListCrawlers
+                Resource: "*"
+              # Secrets Manager — fetch Redshift credentials via VPC endpoint
+              - Sid: SecretsManagerRead
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:datalake/*"
+              # Redshift Data API — used by RedshiftDataOperator in DAGs
+              - Sid: RedshiftDataAPIAccess
+                Effect: Allow
+                Action:
+                  - redshift-data:ExecuteStatement
+                  - redshift-data:DescribeStatement
+                  - redshift-data:GetStatementResult
+                  - redshift-data:ListStatements
+                  - redshift-data:CancelStatement
+                  - redshift-serverless:GetCredentials
+                Resource: "*"
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Service
+          Value: MWAA
+
+  # ── Redshift Serverless IAM Role ─────────────────────────────────────────────
+  RedshiftServerlessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: RedshiftServerlessRole-AccountB
+      Description: IAM role attached to Redshift Serverless namespace for S3 COPY and UNLOAD
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: redshift-serverless.amazonaws.com
+            Action: sts:AssumeRole
+          - Effect: Allow
+            Principal:
+              Service: redshift.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RedshiftCrossAccountAssumeRole
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AssumeAccountARedshiftRole
+                Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub "arn:aws:iam::${AccountAId}:role/CrossAccountRedshiftRole-AccountA"
+                Condition:
+                  StringEquals:
+                    sts:ExternalId: !Sub "redshift-cross-account-${EnvironmentName}"
+        - PolicyName: RedshiftS3Operations
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RedshiftLocalS3Access
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub "arn:aws:s3:::redshift-staging-${AWS::AccountId}-${AWS::Region}"
+                  - !Sub "arn:aws:s3:::redshift-staging-${AWS::AccountId}-${AWS::Region}/*"
+              - Sid: SecretsManagerForRedshift
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:datalake/redshift/*"
+              - Sid: GlueCatalogAccess
+                Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetTable
+                  - glue:GetPartitions
+                Resource: "*"
+              - Sid: LakeFormationAccess
+                Effect: Allow
+                Action:
+                  - lakeformation:GetDataAccess
+                Resource: "*"
+
+Outputs:
+  GlueExecutionRoleArn:
+    Value: !GetAtt GlueExecutionRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-GlueExecutionRoleArn"
+  MWAAExecutionRoleArn:
+    Value: !GetAtt MWAAExecutionRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-MWAAExecutionRoleArn"
+  RedshiftServerlessRoleArn:
+    Value: !GetAtt RedshiftServerlessRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-RedshiftServerlessRoleArn"

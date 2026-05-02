@@ -1,0 +1,252 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account A (Central Account) — IAM cross-account trust roles. These roles are
+  assumed by Account B services (Glue, MWAA, Redshift) to access central lake
+  resources. Scoped to least-privilege per the zero-trust model.
+
+Parameters:
+  AccountBId:
+    Type: String
+    Description: AWS Account ID of the Data Engineering account (Account B)
+  EnvironmentName:
+    Type: String
+    Default: prod
+  S3StackName:
+    Type: String
+    Description: Name of the Account A S3 buckets CloudFormation stack
+
+Resources:
+
+  # ── Cross-Account Role: Glue ETL ────────────────────────────────────────────
+  # Account B's GlueExecutionRole assumes this role via sts:AssumeRole to gain
+  # scoped read on raw data and read/write on staging data in Account A.
+  CrossAccountGlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CrossAccountGlueRole-AccountA
+      Description: Assumed by Account B Glue jobs for S3 and Glue Catalog access in Account A
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/GlueExecutionRole-AccountB"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Sub "glue-cross-account-${EnvironmentName}"
+      MaxSessionDuration: 3600
+      Policies:
+        - PolicyName: GlueS3ReadWritePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadRawData
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:GetObjectTagging
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-RawDataBucket"
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}/*"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-RawDataBucket"
+              - Sid: ReadWriteStagingData
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-StagingDataBucket"
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}/*"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-StagingDataBucket"
+              - Sid: KMSDecryptEncrypt
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                  - kms:DescribeKey
+                  - kms:ReEncryptFrom
+                  - kms:ReEncryptTo
+                Resource:
+                  Fn::ImportValue: !Sub "${S3StackName}-KMSKeyArn"
+              - Sid: GlueCatalogAccess
+                Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                  - glue:CreateTable
+                  - glue:UpdateTable
+                  - glue:BatchCreatePartition
+                  - glue:CreatePartition
+                  - glue:UpdatePartition
+                Resource: "*"
+              - Sid: LakeFormationGetAccess
+                Effect: Allow
+                Action:
+                  - lakeformation:GetDataAccess
+                Resource: "*"
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ── Cross-Account Role: MWAA Orchestration ──────────────────────────────────
+  CrossAccountMWAARole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CrossAccountMWAARole-AccountA
+      Description: Assumed by Account B MWAA execution role for S3 sensor polling
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/MWAAExecutionRole-AccountB"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Sub "mwaa-cross-account-${EnvironmentName}"
+      MaxSessionDuration: 3600
+      Policies:
+        - PolicyName: MWAAs3SensorPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PollRawDataBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                  - s3:GetObjectTagging
+                Resource:
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-RawDataBucket"
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}/*"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-RawDataBucket"
+              - Sid: WriteAnalyticsBucket
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-AnalyticsDataBucket"
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}/*"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-AnalyticsDataBucket"
+              - Sid: KMSDecrypt
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                  - kms:DescribeKey
+                Resource:
+                  Fn::ImportValue: !Sub "${S3StackName}-KMSKeyArn"
+              - Sid: GlueJobControl
+                Effect: Allow
+                Action:
+                  - glue:StartJobRun
+                  - glue:GetJobRun
+                  - glue:GetJobRuns
+                  - glue:BatchStopJobRun
+                  - glue:StartCrawler
+                  - glue:GetCrawler
+                  - glue:GetCrawlerMetrics
+                Resource: "*"
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ── Cross-Account Role: Redshift Unload ─────────────────────────────────────
+  CrossAccountRedshiftRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CrossAccountRedshiftRole-AccountA
+      Description: Assumed by Account B Redshift Serverless for UNLOAD to central analytics bucket
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/RedshiftServerlessRole-AccountB"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Sub "redshift-cross-account-${EnvironmentName}"
+      MaxSessionDuration: 3600
+      Policies:
+        - PolicyName: RedshiftUnloadPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: UnloadToAnalyticsBucket
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-AnalyticsDataBucket"
+                  - !Sub
+                    - "arn:aws:s3:::${Bucket}/unload/*"
+                    - Bucket:
+                        Fn::ImportValue: !Sub "${S3StackName}-AnalyticsDataBucket"
+              - Sid: KMSForUnload
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                  - kms:DescribeKey
+                Resource:
+                  Fn::ImportValue: !Sub "${S3StackName}-KMSKeyArn"
+
+Outputs:
+  CrossAccountGlueRoleArn:
+    Value: !GetAtt CrossAccountGlueRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-CrossAccountGlueRoleArn"
+  CrossAccountMWAARoleArn:
+    Value: !GetAtt CrossAccountMWAARole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-CrossAccountMWAARoleArn"
+  CrossAccountRedshiftRoleArn:
+    Value: !GetAtt CrossAccountRedshiftRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-CrossAccountRedshiftRoleArn"

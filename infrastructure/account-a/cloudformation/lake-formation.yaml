@@ -1,0 +1,312 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account A (Central Account) — AWS Lake Formation TBAC governance layer.
+  Defines the LF-Tag ontology, registers S3 locations, creates the Glue Data
+  Catalog databases, and applies column-level principal grants to Account B
+  IAM roles. Lake Formation overrides default IAM-only access on registered paths.
+
+Parameters:
+  S3StackName:
+    Type: String
+    Description: CloudFormation stack name for the Account A S3 resources
+  IAMStackName:
+    Type: String
+    Description: CloudFormation stack name for the Account A IAM cross-account roles
+  AccountBId:
+    Type: String
+    Description: AWS Account ID for Account B (Data Engineering)
+  EnvironmentName:
+    Type: String
+    Default: prod
+  LakeFormationAdminRoleArn:
+    Type: String
+    Description: ARN of the IAM role that should act as Lake Formation data lake admin
+
+Resources:
+
+  # ── Lake Formation Settings ──────────────────────────────────────────────────
+  # Switches the default permission model from IAM-only to Lake Formation.
+  # After this, IAM policies alone are insufficient — LF permissions also required.
+  LakeFormationSettings:
+    Type: AWS::LakeFormation::DataLakeSettings
+    Properties:
+      Admins:
+        - DataLakePrincipalIdentifier: !Ref LakeFormationAdminRoleArn
+        - DataLakePrincipalIdentifier:
+            Fn::ImportValue: !Sub "${S3StackName}-LakeFormationRoleArn"
+      CreateDatabaseDefaultPermissions: []
+      CreateTableDefaultPermissions: []
+      TrustedResourceOwners:
+        - !Ref AWS::AccountId
+        - !Ref AccountBId
+
+  # ── S3 Location Registrations ───────────────────────────────────────────────
+  # Registering a path transfers credential-vending authority to Lake Formation.
+  RawBucketRegistration:
+    Type: AWS::LakeFormation::Resource
+    DependsOn: LakeFormationSettings
+    Properties:
+      ResourceArn:
+        Fn::ImportValue: !Sub "${S3StackName}-RawDataBucketArn"
+      UseServiceLinkedRole: false
+      RoleArn:
+        Fn::ImportValue: !Sub "${S3StackName}-LakeFormationRoleArn"
+
+  # ── LF-Tag Ontology ─────────────────────────────────────────────────────────
+  # Key: Confidential — governs PII and sensitive financial data
+  TagConfidential:
+    Type: AWS::LakeFormation::Tag
+    DependsOn: LakeFormationSettings
+    Properties:
+      TagKey: Confidential
+      TagValues:
+        - "True"
+        - "False"
+
+  # Key: Department — governs multi-tenant business unit isolation
+  TagDepartment:
+    Type: AWS::LakeFormation::Tag
+    DependsOn: LakeFormationSettings
+    Properties:
+      TagKey: Department
+      TagValues:
+        - Marketing
+        - Finance
+        - Engineering
+        - HR
+        - Operations
+        - Analytics
+
+  # Key: DataQuality — governs promotion stages through the medallion tiers
+  TagDataQuality:
+    Type: AWS::LakeFormation::Tag
+    DependsOn: LakeFormationSettings
+    Properties:
+      TagKey: DataQuality
+      TagValues:
+        - Raw
+        - Validated
+        - Curated
+        - Certified
+
+  # Key: RetentionPolicy — maps to physical lifecycle rules
+  TagRetentionPolicy:
+    Type: AWS::LakeFormation::Tag
+    DependsOn: LakeFormationSettings
+    Properties:
+      TagKey: RetentionPolicy
+      TagValues:
+        - Short       # 30 days
+        - Standard    # 1 year
+        - Long        # 7 years (regulatory)
+        - Indefinite
+
+  # ── Glue Catalog Databases ───────────────────────────────────────────────────
+  RawDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: datalake_raw
+        Description: "Raw ingestion zone — immutable source-of-truth landing area"
+        LocationUri:
+          !Sub
+            - "s3://${Bucket}/raw/"
+            - Bucket:
+                Fn::ImportValue: !Sub "${S3StackName}-RawDataBucket"
+        Parameters:
+          classification: parquet
+          lakeformation_governed: "true"
+
+  StagingDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: datalake_staging
+        Description: "Staging zone — cleaned and validated data awaiting dimensional load"
+        LocationUri:
+          !Sub
+            - "s3://${Bucket}/staging/"
+            - Bucket:
+                Fn::ImportValue: !Sub "${S3StackName}-StagingDataBucket"
+        Parameters:
+          classification: parquet
+          lakeformation_governed: "true"
+
+  AnalyticsDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: datalake_analytics
+        Description: "Analytics zone — aggregated reports unloaded from Redshift"
+        Parameters:
+          classification: parquet
+          lakeformation_governed: "true"
+
+  # ── LF-Tag Assignments on Databases ─────────────────────────────────────────
+  RawDatabaseTagAssignment:
+    Type: AWS::LakeFormation::TagAssociation
+    DependsOn:
+      - RawDatabase
+      - TagConfidential
+      - TagDataQuality
+      - TagRetentionPolicy
+    Properties:
+      Resource:
+        Database:
+          CatalogId: !Ref AWS::AccountId
+          Name: datalake_raw
+      LFTags:
+        - CatalogId: !Ref AWS::AccountId
+          TagKey: Confidential
+          TagValues: ["True"]
+        - CatalogId: !Ref AWS::AccountId
+          TagKey: DataQuality
+          TagValues: ["Raw"]
+        - CatalogId: !Ref AWS::AccountId
+          TagKey: RetentionPolicy
+          TagValues: ["Long"]
+
+  StagingDatabaseTagAssignment:
+    Type: AWS::LakeFormation::TagAssociation
+    DependsOn:
+      - StagingDatabase
+      - TagDataQuality
+    Properties:
+      Resource:
+        Database:
+          CatalogId: !Ref AWS::AccountId
+          Name: datalake_staging
+      LFTags:
+        - CatalogId: !Ref AWS::AccountId
+          TagKey: DataQuality
+          TagValues: ["Validated"]
+        - CatalogId: !Ref AWS::AccountId
+          TagKey: RetentionPolicy
+          TagValues: ["Short"]
+
+  AnalyticsDatabaseTagAssignment:
+    Type: AWS::LakeFormation::TagAssociation
+    DependsOn:
+      - AnalyticsDatabase
+      - TagDataQuality
+    Properties:
+      Resource:
+        Database:
+          CatalogId: !Ref AWS::AccountId
+          Name: datalake_analytics
+      LFTags:
+        - CatalogId: !Ref AWS::AccountId
+          TagKey: DataQuality
+          TagValues: ["Certified"]
+        - CatalogId: !Ref AWS::AccountId
+          TagKey: Confidential
+          TagValues: ["False"]
+
+  # ── TBAC Principal Grants ────────────────────────────────────────────────────
+  # Account B's Glue role may SELECT on Raw (Confidential=False tables only)
+  GlueRoleRawReadGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    DependsOn:
+      - LakeFormationSettings
+      - TagConfidential
+      - TagDataQuality
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier:
+          Fn::ImportValue: !Sub "${IAMStackName}-CrossAccountGlueRoleArn"
+      Resource:
+        LFTagPolicy:
+          CatalogId: !Ref AWS::AccountId
+          ResourceType: TABLE
+          Expression:
+            - TagKey: DataQuality
+              TagValues: ["Raw", "Validated"]
+            - TagKey: Confidential
+              TagValues: ["False"]
+      Permissions:
+        - SELECT
+        - DESCRIBE
+      PermissionsWithGrantOption: []
+
+  # Account B's Glue role has full write on Staging
+  GlueRoleStagingWriteGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    DependsOn:
+      - LakeFormationSettings
+      - TagDataQuality
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier:
+          Fn::ImportValue: !Sub "${IAMStackName}-CrossAccountGlueRoleArn"
+      Resource:
+        LFTagPolicy:
+          CatalogId: !Ref AWS::AccountId
+          ResourceType: DATABASE
+          Expression:
+            - TagKey: DataQuality
+              TagValues: ["Validated"]
+      Permissions:
+        - CREATE_TABLE
+        - ALTER
+        - DROP
+        - DESCRIBE
+      PermissionsWithGrantOption: []
+
+  # Account B's MWAA role can describe tables for sensor polling
+  MWAARoleDescribeGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    DependsOn: LakeFormationSettings
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier:
+          Fn::ImportValue: !Sub "${IAMStackName}-CrossAccountMWAARoleArn"
+      Resource:
+        LFTagPolicy:
+          CatalogId: !Ref AWS::AccountId
+          ResourceType: TABLE
+          Expression:
+            - TagKey: DataQuality
+              TagValues: ["Raw", "Validated", "Certified"]
+      Permissions:
+        - DESCRIBE
+      PermissionsWithGrantOption: []
+
+  # Account B's Redshift role can SELECT and INSERT on Analytics tables
+  RedshiftRoleAnalyticsGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    DependsOn:
+      - LakeFormationSettings
+      - TagDataQuality
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier:
+          Fn::ImportValue: !Sub "${IAMStackName}-CrossAccountRedshiftRoleArn"
+      Resource:
+        LFTagPolicy:
+          CatalogId: !Ref AWS::AccountId
+          ResourceType: TABLE
+          Expression:
+            - TagKey: DataQuality
+              TagValues: ["Certified"]
+      Permissions:
+        - SELECT
+        - INSERT
+        - DESCRIBE
+      PermissionsWithGrantOption: []
+
+Outputs:
+  RawDatabaseName:
+    Value: datalake_raw
+    Export:
+      Name: !Sub "${AWS::StackName}-RawDatabaseName"
+  StagingDatabaseName:
+    Value: datalake_staging
+    Export:
+      Name: !Sub "${AWS::StackName}-StagingDatabaseName"
+  AnalyticsDatabaseName:
+    Value: datalake_analytics
+    Export:
+      Name: !Sub "${AWS::StackName}-AnalyticsDatabaseName"

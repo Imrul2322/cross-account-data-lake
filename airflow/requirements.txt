@@ -1,0 +1,18 @@
+# Amazon MWAA — Airflow provider requirements
+# Pin to versions tested against Airflow 2.9.x (MWAA runtime).
+# Upload this file to the MWAA S3 bucket at requirements.txt.
+
+apache-airflow-providers-amazon==8.22.0
+apache-airflow-providers-common-sql==1.14.0
+
+# AWS Secrets Manager Airflow backend
+aws-airflow-community-providers==3.0.0
+
+# Redshift connectivity (psycopg2 for RedshiftSQLOperator)
+psycopg2-binary==2.9.9
+
+# Data quality library (used in custom DQ sensors if added)
+great-expectations==0.18.19
+
+# Utilities
+python-dateutil==2.9.0

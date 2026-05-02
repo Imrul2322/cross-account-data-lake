@@ -1,0 +1,452 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account A (Central Account) — S3 Data Lake buckets with Hive-style partitioning,
+  lifecycle policies, versioning, and server-side encryption. Bucket policy grants
+  cross-account read access to Account B Glue and MWAA execution roles.
+
+Parameters:
+  AccountBId:
+    Type: String
+    Description: AWS Account ID for the Data Engineering account (Account B)
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  RawBucketName:
+    Type: String
+    Default: enterprise-datalake-raw
+  StagingBucketName:
+    Type: String
+    Default: enterprise-datalake-staging
+  AnalyticsBucketName:
+    Type: String
+    Default: enterprise-datalake-analytics
+  LogsBucketName:
+    Type: String
+    Default: enterprise-datalake-access-logs
+
+Resources:
+
+  # ── Access Logs Bucket ──────────────────────────────────────────────────────
+  AccessLogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${LogsBucketName}-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Purpose
+          Value: S3AccessLogs
+
+  AccessLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AccessLogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: S3ServerAccessLogsPolicy
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${AccessLogsBucket.Arn}/s3-access-logs/*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # ── Raw Data Bucket ─────────────────────────────────────────────────────────
+  RawDataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${RawBucketName}-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref DataLakeKMSKey
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: s3-access-logs/raw/
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: RawDataRetention
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 365
+                StorageClass: GLACIER
+            NoncurrentVersionTransitions:
+              - TransitionInDays: 30
+                StorageClass: STANDARD_IA
+            NoncurrentVersionExpirationInDays: 365
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: DataClassification
+          Value: Confidential
+        - Key: LakeFormationRegistered
+          Value: "true"
+        - Key: HivePartitioned
+          Value: "true"
+
+  RawDataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref RawDataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Enforce TLS in transit
+          - Sid: DenyNonTLS
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt RawDataBucket.Arn
+              - !Sub "${RawDataBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+          # Cross-account: Glue execution role in Account B may read raw objects
+          - Sid: AllowCrossAccountGlueRead
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/GlueExecutionRole-AccountB"
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource:
+              - !GetAtt RawDataBucket.Arn
+              - !Sub "${RawDataBucket.Arn}/*"
+
+          # Cross-account: MWAA execution role in Account B may list/read for sensors
+          - Sid: AllowCrossAccountMWAARead
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/MWAAExecutionRole-AccountB"
+            Action:
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource:
+              - !GetAtt RawDataBucket.Arn
+              - !Sub "${RawDataBucket.Arn}/*"
+
+          # Lake Formation service role gets full access for credential vending
+          - Sid: AllowLakeFormationServiceRole
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt LakeFormationServiceRole.Arn
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource:
+              - !GetAtt RawDataBucket.Arn
+              - !Sub "${RawDataBucket.Arn}/*"
+
+  # ── Staging Bucket ──────────────────────────────────────────────────────────
+  StagingDataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${StagingBucketName}-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref DataLakeKMSKey
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: s3-access-logs/staging/
+      LifecycleConfiguration:
+        Rules:
+          - Id: StagingDataExpiry
+            Status: Enabled
+            ExpirationInDays: 30
+            NoncurrentVersionExpirationInDays: 7
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: DataClassification
+          Value: Internal
+        - Key: LakeFormationRegistered
+          Value: "true"
+
+  StagingDataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StagingDataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonTLS
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt StagingDataBucket.Arn
+              - !Sub "${StagingDataBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: AllowCrossAccountGlueReadWrite
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/GlueExecutionRole-AccountB"
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource:
+              - !GetAtt StagingDataBucket.Arn
+              - !Sub "${StagingDataBucket.Arn}/*"
+          - Sid: AllowLakeFormationServiceRole
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt LakeFormationServiceRole.Arn
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+            Resource:
+              - !GetAtt StagingDataBucket.Arn
+              - !Sub "${StagingDataBucket.Arn}/*"
+
+  # ── Analytics / Unload Target Bucket ───────────────────────────────────────
+  AnalyticsDataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${AnalyticsBucketName}-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref DataLakeKMSKey
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: s3-access-logs/analytics/
+      LifecycleConfiguration:
+        Rules:
+          - Id: AnalyticsIntelligentTiering
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 0
+                StorageClass: INTELLIGENT_TIERING
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: DataClassification
+          Value: Public
+        - Key: LakeFormationRegistered
+          Value: "true"
+
+  AnalyticsDataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AnalyticsDataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonTLS
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt AnalyticsDataBucket.Arn
+              - !Sub "${AnalyticsDataBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: AllowRedshiftUnload
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/RedshiftServerlessRole-AccountB"
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource:
+              - !GetAtt AnalyticsDataBucket.Arn
+              - !Sub "${AnalyticsDataBucket.Arn}/*"
+          - Sid: AllowCrossAccountMWAAWrite
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/MWAAExecutionRole-AccountB"
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+              - s3:ListBucket
+            Resource:
+              - !GetAtt AnalyticsDataBucket.Arn
+              - !Sub "${AnalyticsDataBucket.Arn}/*"
+
+  # ── KMS Key ─────────────────────────────────────────────────────────────────
+  DataLakeKMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: CMK for Data Lake S3 bucket encryption (Account A)
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableRootAccountAccess
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: kms:*
+            Resource: "*"
+          - Sid: AllowCrossAccountGlueDecrypt
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/GlueExecutionRole-AccountB"
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: "*"
+          - Sid: AllowCrossAccountRedshiftDecrypt
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AccountBId}:role/RedshiftServerlessRole-AccountB"
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: "*"
+          - Sid: AllowLakeFormationKey
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt LakeFormationServiceRole.Arn
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: "*"
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  DataLakeKMSKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/datalake-${EnvironmentName}"
+      TargetKeyId: !Ref DataLakeKMSKey
+
+  # ── Lake Formation Service Role ─────────────────────────────────────────────
+  LakeFormationServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "LakeFormationServiceRole-${EnvironmentName}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lakeformation.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonS3FullAccess
+      Policies:
+        - PolicyName: LakeFormationDataAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lakeformation:GetDataAccess
+                  - lakeformation:GrantPermissions
+                  - lakeformation:RevokePermissions
+                  - lakeformation:ListPermissions
+                  - lakeformation:RegisterResource
+                  - lakeformation:DeregisterResource
+                  - lakeformation:GetDataLakeSettings
+                  - lakeformation:PutDataLakeSettings
+                  - glue:GetDatabase
+                  - glue:GetTable
+                  - glue:GetPartitions
+                Resource: "*"
+
+Outputs:
+  RawDataBucketName:
+    Value: !Ref RawDataBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-RawDataBucket"
+  RawDataBucketArn:
+    Value: !GetAtt RawDataBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-RawDataBucketArn"
+  StagingDataBucketName:
+    Value: !Ref StagingDataBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-StagingDataBucket"
+  AnalyticsDataBucketName:
+    Value: !Ref AnalyticsDataBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-AnalyticsDataBucket"
+  DataLakeKMSKeyArn:
+    Value: !GetAtt DataLakeKMSKey.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-KMSKeyArn"
+  LakeFormationServiceRoleArn:
+    Value: !GetAtt LakeFormationServiceRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-LakeFormationRoleArn"

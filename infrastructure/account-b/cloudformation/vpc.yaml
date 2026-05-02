@@ -1,0 +1,433 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account B (Data Engineering Account) — VPC topology for MWAA and Redshift Serverless.
+  Two private subnets for MWAA (multi-AZ), two private subnets for Redshift Serverless,
+  public subnets with NAT Gateways for outbound internet access (PyPI, AWS APIs),
+  and VPC endpoints for Secrets Manager, S3, Glue, and KMS to avoid NAT charges
+  on high-volume data plane calls.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+  VpcCidr:
+    Type: String
+    Default: 10.1.0.0/16
+  MWAAPrivateSubnet1Cidr:
+    Type: String
+    Default: 10.1.0.0/24
+  MWAAPrivateSubnet2Cidr:
+    Type: String
+    Default: 10.1.1.0/24
+  RedshiftPrivateSubnet1Cidr:
+    Type: String
+    Default: 10.1.2.0/24
+  RedshiftPrivateSubnet2Cidr:
+    Type: String
+    Default: 10.1.3.0/24
+  PublicSubnet1Cidr:
+    Type: String
+    Default: 10.1.4.0/24
+  PublicSubnet2Cidr:
+    Type: String
+    Default: 10.1.5.0/24
+
+Resources:
+
+  # ── VPC ──────────────────────────────────────────────────────────────────────
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub "datalake-engineering-vpc-${EnvironmentName}"
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ── Internet Gateway ─────────────────────────────────────────────────────────
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "datalake-igw-${EnvironmentName}"
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ── Public Subnets ───────────────────────────────────────────────────────────
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet1Cidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "public-subnet-1-${EnvironmentName}"
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet2Cidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "public-subnet-2-${EnvironmentName}"
+
+  # ── MWAA Private Subnets ─────────────────────────────────────────────────────
+  MWAAPrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref MWAAPrivateSubnet1Cidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "mwaa-private-subnet-1-${EnvironmentName}"
+        - Key: Purpose
+          Value: MWAA
+
+  MWAAPrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref MWAAPrivateSubnet2Cidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "mwaa-private-subnet-2-${EnvironmentName}"
+        - Key: Purpose
+          Value: MWAA
+
+  # ── Redshift Private Subnets ─────────────────────────────────────────────────
+  RedshiftPrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref RedshiftPrivateSubnet1Cidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "redshift-private-subnet-1-${EnvironmentName}"
+        - Key: Purpose
+          Value: RedshiftServerless
+
+  RedshiftPrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref RedshiftPrivateSubnet2Cidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "redshift-private-subnet-2-${EnvironmentName}"
+        - Key: Purpose
+          Value: RedshiftServerless
+
+  # ── NAT Gateways ─────────────────────────────────────────────────────────────
+  NatEIP1:
+    Type: AWS::EC2::EIP
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+
+  NatEIP2:
+    Type: AWS::EC2::EIP
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP1.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub "nat-gw-1-${EnvironmentName}"
+
+  NatGateway2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP2.AllocationId
+      SubnetId: !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "nat-gw-2-${EnvironmentName}"
+
+  # ── Route Tables ─────────────────────────────────────────────────────────────
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: public-rt
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  MWAAPrivateRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: mwaa-private-rt-1
+
+  MWAAPrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref MWAAPrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway1
+
+  MWAAPrivateSubnet1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref MWAAPrivateSubnet1
+      RouteTableId: !Ref MWAAPrivateRouteTable1
+
+  MWAAPrivateRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: mwaa-private-rt-2
+
+  MWAAPrivateRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref MWAAPrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway2
+
+  MWAAPrivateSubnet2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref MWAAPrivateSubnet2
+      RouteTableId: !Ref MWAAPrivateRouteTable2
+
+  RedshiftPrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: redshift-private-rt
+
+  RedshiftPrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref RedshiftPrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway1
+
+  RedshiftPrivateSubnet1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref RedshiftPrivateSubnet1
+      RouteTableId: !Ref RedshiftPrivateRouteTable
+
+  RedshiftPrivateSubnet2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref RedshiftPrivateSubnet2
+      RouteTableId: !Ref RedshiftPrivateRouteTable
+
+  # ── Security Groups ───────────────────────────────────────────────────────────
+  MWAASecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: MWAA environment security group — self-referencing for intra-cluster and Redshift egress
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "mwaa-sg-${EnvironmentName}"
+
+  # MWAA workers must communicate with each other and the scheduler
+  MWAAIngressSelfReference:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref MWAASecurityGroup
+      IpProtocol: -1
+      SourceSecurityGroupId: !Ref MWAASecurityGroup
+      Description: Allow all intra-MWAA cluster traffic
+
+  MWAAEgressAll:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref MWAASecurityGroup
+      IpProtocol: -1
+      CidrIp: 0.0.0.0/0
+      Description: Allow all outbound (NAT/VPC endpoints)
+
+  RedshiftSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Redshift Serverless security group — ingress from MWAA only
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "redshift-sg-${EnvironmentName}"
+
+  RedshiftIngressFromMWAA:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RedshiftSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5439
+      ToPort: 5439
+      SourceSecurityGroupId: !Ref MWAASecurityGroup
+      Description: Allow Redshift port from MWAA workers only
+
+  RedshiftEgressAll:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref RedshiftSecurityGroup
+      IpProtocol: -1
+      CidrIp: 0.0.0.0/0
+      Description: Allow all outbound for S3 UNLOAD via VPC endpoint
+
+  VPCEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Interface VPC endpoints (Secrets Manager, Glue, KMS)
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref MWAASecurityGroup
+          Description: HTTPS from MWAA
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref RedshiftSecurityGroup
+          Description: HTTPS from Redshift
+      Tags:
+        - Key: Name
+          Value: !Sub "vpce-sg-${EnvironmentName}"
+
+  # ── VPC Endpoints ─────────────────────────────────────────────────────────────
+  # S3 Gateway endpoint — free, avoids NAT for all S3 traffic
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref MWAAPrivateRouteTable1
+        - !Ref MWAAPrivateRouteTable2
+        - !Ref RedshiftPrivateRouteTable
+
+  # Secrets Manager Interface endpoint — required for Airflow to securely fetch credentials
+  SecretsManagerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.secretsmanager"
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref MWAAPrivateSubnet1
+        - !Ref MWAAPrivateSubnet2
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+      PrivateDnsEnabled: true
+
+  # Glue Interface endpoint
+  GlueEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.glue"
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref MWAAPrivateSubnet1
+        - !Ref MWAAPrivateSubnet2
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+      PrivateDnsEnabled: true
+
+  # KMS Interface endpoint — required for CMK-encrypted S3 reads from private subnets
+  KMSEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.kms"
+      VpcEndpointType: Interface
+      SubnetIds:
+        - !Ref MWAAPrivateSubnet1
+        - !Ref MWAAPrivateSubnet2
+        - !Ref RedshiftPrivateSubnet1
+        - !Ref RedshiftPrivateSubnet2
+      SecurityGroupIds:
+        - !Ref VPCEndpointSecurityGroup
+      PrivateDnsEnabled: true
+
+Outputs:
+  VpcId:
+    Value: !Ref VPC
+    Export:
+      Name: !Sub "${AWS::StackName}-VpcId"
+  VpcCidr:
+    Value: !GetAtt VPC.CidrBlock
+    Export:
+      Name: !Sub "${AWS::StackName}-VpcCidr"
+  MWAAPrivateSubnet1Id:
+    Value: !Ref MWAAPrivateSubnet1
+    Export:
+      Name: !Sub "${AWS::StackName}-MWAAPrivateSubnet1"
+  MWAAPrivateSubnet2Id:
+    Value: !Ref MWAAPrivateSubnet2
+    Export:
+      Name: !Sub "${AWS::StackName}-MWAAPrivateSubnet2"
+  RedshiftPrivateSubnet1Id:
+    Value: !Ref RedshiftPrivateSubnet1
+    Export:
+      Name: !Sub "${AWS::StackName}-RedshiftPrivateSubnet1"
+  RedshiftPrivateSubnet2Id:
+    Value: !Ref RedshiftPrivateSubnet2
+    Export:
+      Name: !Sub "${AWS::StackName}-RedshiftPrivateSubnet2"
+  MWAASecurityGroupId:
+    Value: !Ref MWAASecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-MWAASecurityGroup"
+  RedshiftSecurityGroupId:
+    Value: !Ref RedshiftSecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-RedshiftSecurityGroup"

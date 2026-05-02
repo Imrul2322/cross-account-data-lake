@@ -1,0 +1,137 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account B (Data Engineering Account) — Amazon Redshift Serverless namespace
+  and workgroup. Namespace holds the database and user credentials. Workgroup
+  provides the compute layer with configurable RPUs. Both are deployed into the
+  private Redshift subnets established by the VPC stack, isolated from MWAA
+  subnets and accessible only via VPC Peering or internal SG rules.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+  VpcStackName:
+    Type: String
+  IAMStackName:
+    Type: String
+  SecretsStackName:
+    Type: String
+  RedshiftNamespaceName:
+    Type: String
+    Default: datalake-ns
+  RedshiftWorkgroupName:
+    Type: String
+    Default: datalake-wg
+  RedshiftDatabaseName:
+    Type: String
+    Default: datalake
+  RedshiftAdminUser:
+    Type: String
+    Default: admin
+  RedshiftAdminPassword:
+    Type: String
+    NoEcho: true
+  BaseRPU:
+    Type: Number
+    Default: 32
+    MinValue: 8
+    MaxValue: 512
+    Description: >
+      Base Redshift Processing Units. Each RPU provides 16 GB memory.
+      32 RPU = 512 GB — suitable for large joins and complex aggregations.
+      Set to 8 RPU for dev/staging to minimize cost.
+
+Resources:
+
+  # ── Redshift Serverless Namespace ────────────────────────────────────────────
+  # The namespace is the logical container for databases, users, and schemas.
+  RedshiftNamespace:
+    Type: AWS::RedshiftServerless::Namespace
+    Properties:
+      NamespaceName: !Ref RedshiftNamespaceName
+      DbName: !Ref RedshiftDatabaseName
+      AdminUsername: !Ref RedshiftAdminUser
+      AdminUserPassword: !Ref RedshiftAdminPassword
+      DefaultIamRoleArn:
+        Fn::ImportValue: !Sub "${IAMStackName}-RedshiftServerlessRoleArn"
+      IamRoles:
+        - Fn::ImportValue: !Sub "${IAMStackName}-RedshiftServerlessRoleArn"
+      LogExports:
+        - userlog
+        - connectionlog
+        - useractivitylog
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Service
+          Value: RedshiftServerless
+
+  # ── Redshift Serverless Workgroup ────────────────────────────────────────────
+  # The workgroup provides the compute resources. Redshift Serverless automatically
+  # scales between BaseCapacity and 8x BaseCapacity within the same billing cycle.
+  RedshiftWorkgroup:
+    Type: AWS::RedshiftServerless::Workgroup
+    DependsOn: RedshiftNamespace
+    Properties:
+      WorkgroupName: !Ref RedshiftWorkgroupName
+      NamespaceName: !Ref RedshiftNamespaceName
+      BaseCapacity: !Ref BaseRPU
+      PubliclyAccessible: false
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${VpcStackName}-RedshiftPrivateSubnet1"
+        - Fn::ImportValue: !Sub "${VpcStackName}-RedshiftPrivateSubnet2"
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub "${VpcStackName}-RedshiftSecurityGroup"
+      # Enhanced VPC routing forces all COPY/UNLOAD traffic through VPC endpoints
+      # rather than the public Redshift service endpoint — required for private S3 access.
+      EnhancedVpcRouting: true
+      ConfigParameters:
+        - ParameterKey: enable_user_activity_logging
+          ParameterValue: "true"
+        - ParameterKey: auto_mv
+          ParameterValue: "true"
+        - ParameterKey: datestyle
+          ParameterValue: ISO, MDY
+        - ParameterKey: search_path
+          ParameterValue: staging, dimensional, analytics, public
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Service
+          Value: RedshiftServerless
+
+  # ── CloudWatch Alarms ─────────────────────────────────────────────────────────
+  RedshiftComputeUsageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "redshift-serverless-rpu-usage-${EnvironmentName}"
+      AlarmDescription: Alert when Redshift Serverless compute utilization exceeds 80% of base RPU
+      Namespace: AWS/Redshift-Serverless
+      MetricName: ComputeSeconds
+      Dimensions:
+        - Name: Workgroup
+          Value: !Ref RedshiftWorkgroupName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 720
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  RedshiftNamespaceName:
+    Value: !Ref RedshiftNamespaceName
+    Export:
+      Name: !Sub "${AWS::StackName}-NamespaceName"
+  RedshiftWorkgroupName:
+    Value: !Ref RedshiftWorkgroupName
+    Export:
+      Name: !Sub "${AWS::StackName}-WorkgroupName"
+  RedshiftEndpoint:
+    Value: !Sub "${RedshiftWorkgroupName}.${AWS::AccountId}.${AWS::Region}.redshift-serverless.amazonaws.com"
+    Export:
+      Name: !Sub "${AWS::StackName}-EndpointAddress"
+  RedshiftDatabaseName:
+    Value: !Ref RedshiftDatabaseName
+    Export:
+      Name: !Sub "${AWS::StackName}-DatabaseName"

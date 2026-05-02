@@ -1,0 +1,233 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Account B (Data Engineering Account) — Amazon Managed Workflows for Apache
+  Airflow (MWAA) environment. Deploys a fully managed Airflow cluster into the
+  private MWAA subnets. Secrets Manager is configured as the Airflow secrets
+  backend so DAGs resolve connections/variables without hard-coded credentials.
+  Logging streams all Airflow component logs to CloudWatch.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+  VpcStackName:
+    Type: String
+  IAMStackName:
+    Type: String
+  MWAAEnvironmentName:
+    Type: String
+    Default: datalake-orchestration
+  MWAAAirflowVersion:
+    Type: String
+    Default: "2.9.2"
+  MWAAEnvironmentClass:
+    Type: String
+    Default: mw1.medium
+    AllowedValues:
+      - mw1.micro
+      - mw1.small
+      - mw1.medium
+      - mw1.large
+      - mw1.xlarge
+    Description: >
+      mw1.micro / mw1.small — dev/staging. mw1.medium — light production
+      workloads. mw1.large / mw1.xlarge — high concurrency enterprise.
+  MinWorkers:
+    Type: Number
+    Default: 1
+  MaxWorkers:
+    Type: Number
+    Default: 10
+  Schedulers:
+    Type: Number
+    Default: 2
+    Description: Number of Airflow schedulers (2 for HA in production)
+  DagS3Path:
+    Type: String
+    Default: dags/
+  RequirementsS3Path:
+    Type: String
+    Default: requirements.txt
+  PluginsS3Path:
+    Type: String
+    Default: plugins.zip
+  WeeklyMaintenanceWindowStart:
+    Type: String
+    Default: MON:03:00
+    Description: UTC maintenance window (format DAY:HH:MM)
+
+Resources:
+
+  # ── MWAA S3 Bucket (DAGs, requirements, plugins) ─────────────────────────────
+  MWAABucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "mwaa-datalake-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Purpose
+          Value: MWAAStorage
+
+  MWAABucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MWAABucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonTLS
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt MWAABucket.Arn
+              - !Sub "${MWAABucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: AllowMWAARole
+            Effect: Allow
+            Principal:
+              AWS:
+                Fn::ImportValue: !Sub "${IAMStackName}-MWAAExecutionRoleArn"
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:PutObject
+              - s3:ListBucket
+            Resource:
+              - !GetAtt MWAABucket.Arn
+              - !Sub "${MWAABucket.Arn}/*"
+
+  # ── MWAA Environment ──────────────────────────────────────────────────────────
+  MWAAEnvironment:
+    Type: AWS::MWAA::Environment
+    DependsOn: MWAABucketPolicy
+    Properties:
+      Name: !Ref MWAAEnvironmentName
+      AirflowVersion: !Ref MWAAAirflowVersion
+      EnvironmentClass: !Ref MWAAEnvironmentClass
+      ExecutionRoleArn:
+        Fn::ImportValue: !Sub "${IAMStackName}-MWAAExecutionRoleArn"
+      SourceBucketArn: !GetAtt MWAABucket.Arn
+      DagS3Path: !Ref DagS3Path
+      RequirementsS3Path: !Ref RequirementsS3Path
+      PluginsS3Path: !Ref PluginsS3Path
+      MinWorkers: !Ref MinWorkers
+      MaxWorkers: !Ref MaxWorkers
+      Schedulers: !Ref Schedulers
+      WeeklyMaintenanceWindowStart: !Ref WeeklyMaintenanceWindowStart
+      NetworkConfiguration:
+        SubnetIds:
+          - Fn::ImportValue: !Sub "${VpcStackName}-MWAAPrivateSubnet1"
+          - Fn::ImportValue: !Sub "${VpcStackName}-MWAAPrivateSubnet2"
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub "${VpcStackName}-MWAASecurityGroup"
+      WebserverAccessMode: PRIVATE_ONLY
+      # Secrets Manager backend — resolves airflow/connections/* and airflow/variables/*
+      AirflowConfigurationOptions:
+        secrets.backend: aws_airflow_community_providers.providers.amazon.aws.secrets.secrets_manager.SecretsManagerBackend
+        secrets.backend_kwargs: >
+          {"connections_prefix": "airflow/connections",
+           "variables_prefix": "airflow/variables",
+           "sep": "/"}
+        core.parallelism: "128"
+        core.dag_file_processor_timeout: "120"
+        core.dagbag_import_timeout: "90"
+        core.max_active_runs_per_dag: "5"
+        scheduler.min_file_process_interval: "30"
+        scheduler.dag_dir_list_interval: "30"
+        celery.worker_concurrency: "16"
+        logging.logging_level: INFO
+      LoggingConfiguration:
+        DagProcessingLogs:
+          Enabled: true
+          LogLevel: INFO
+        SchedulerLogs:
+          Enabled: true
+          LogLevel: INFO
+        TaskLogs:
+          Enabled: true
+          LogLevel: INFO
+        WebserverLogs:
+          Enabled: true
+          LogLevel: WARNING
+        WorkerLogs:
+          Enabled: true
+          LogLevel: INFO
+      Tags:
+        Environment: !Ref EnvironmentName
+        Service: MWAA
+        ManagedBy: CloudFormation
+
+  # ── CloudWatch Alarms ─────────────────────────────────────────────────────────
+  MWAAQueuedTasksAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "mwaa-queued-tasks-high-${EnvironmentName}"
+      AlarmDescription: Too many tasks queued — consider scaling MaxWorkers
+      Namespace: AmazonMWAA
+      MetricName: QueuedTasks
+      Dimensions:
+        - Name: Function
+          Value: Executor
+        - Name: Environment
+          Value: !Ref MWAAEnvironmentName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 50
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  MWAAFailedTasksAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "mwaa-failed-tasks-${EnvironmentName}"
+      AlarmDescription: ETL task failures detected in MWAA
+      Namespace: AmazonMWAA
+      MetricName: FailedTasks
+      Dimensions:
+        - Name: Function
+          Value: Executor
+        - Name: Environment
+          Value: !Ref MWAAEnvironmentName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  MWAAEnvironmentArn:
+    Value: !GetAtt MWAAEnvironment.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-MWAAEnvironmentArn"
+  MWAAWebserverUrl:
+    Value: !GetAtt MWAAEnvironment.WebserverUrl
+    Export:
+      Name: !Sub "${AWS::StackName}-MWAAWebserverUrl"
+  MWAABucketName:
+    Value: !Ref MWAABucket
+    Export:
+      Name: !Sub "${AWS::StackName}-MWAABucketName"
+  MWAABucketArn:
+    Value: !GetAtt MWAABucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-MWAABucketArn"
